@@ -233,6 +233,18 @@ id -u
 `AIRFLOW_UID: 1000`). If `id -u` prints something else, change both values (or
 the `AIRFLOW_UID` in your `.env`) so they match.
 
+### Known issues in the 2.11 setup
+
+Both are fixed on the `migration/airflow-3.2` branch.
+
+- **`docker compose build` fails on `wkhtmltopdf`** — that PyPI package is an
+  old Python 2 wrapper whose only versions were yanked, so pip refuses it.
+  Remove the `wkhtmltopdf` line from `requirements.txt` (`weasyprint` already
+  covers HTML → PDF).
+- **The first `airflow-init` can fail with `could not translate host name "postgres"`**
+  — the Airflow services don't wait for Postgres to be ready. Run
+  `docker compose up airflow-init` again.
+
 ### A service keeps restarting
 
 ```bash
