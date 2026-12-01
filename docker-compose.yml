@@ -1,44 +1,84 @@
+# Apache Airflow 3.2 — CeleryExecutor stack
+#
+# Based on the official docker-compose for Airflow 3.2.2, with:
+#   - a custom image (see Dockerfile / requirements.txt)
+#   - secrets read from .env (see .env.example)
+#   - non-secret settings kept in config/airflow.cfg
+#
+# Airflow 3 changes compared to the 2.x stack:
+#   - `webserver` was replaced by `api-server` (UI + REST API + Execution API)
+#   - DAG parsing runs in its own `dag-processor` service
+#   - workers talk to the api-server (Execution API) instead of the database
+
 x-airflow-common:
   &airflow-common
   build: .
+  image: ${AIRFLOW_IMAGE_NAME:-airflow-setup:3.2.2}
   environment:
     &airflow-common-env
-    AIRFLOW_UID: 1000
+    AIRFLOW_UID: ${AIRFLOW_UID:-50000}
+    AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
     AIRFLOW__CORE__EXECUTOR: CeleryExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow_prd
-    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres:5432/airflow_prd
-    AIRFLOW__CORE__FERNET_KEY: 'ML8i32UPL1XM3DZldF9PXjfs6qESg0IajOL1AasBA_Y='
-    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
-    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
-    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
-    AIRFLOW__CORE__DEFAULT_TIMEZONE: 'America/Sao_Paulo'
-    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
-    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 60
-    AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: 30
-    AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow:airflow@postgres:5432/airflow_prd
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY:?Set FERNET_KEY in .env (see .env.example)}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW__API__SECRET_KEY:?Set AIRFLOW__API__SECRET_KEY in .env}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:?Set AIRFLOW__API_AUTH__JWT_SECRET in .env}
+    AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
     - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
     - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
-  user: "1000"
+  user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on
     redis:
       condition: service_healthy
+    postgres:
+      condition: service_healthy
 
 services:
   postgres:
+    # Airflow 3.2 supports PostgreSQL 14-18 (13 is no longer supported).
+    # A new volume is used so the old Postgres 13 data stays untouched for rollback.
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow_prd
+    volumes:
+      - postgres-16-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow_prd"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # One-off service used only during the 2.x -> 3.2 upgrade: it serves the old
+  # Postgres 13 volume so its data can be dumped into the new Postgres 16.
+  # Start it with: docker compose --profile migration up -d postgres-legacy
+  postgres-legacy:
     image: postgres:13
+    profiles:
+      - migration
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: airflow
       POSTGRES_DB: airflow_prd
     volumes:
       - postgres-db-volume:/var/lib/postgresql/data
-    restart: always
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow_prd"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
 
   redis:
+    # Limited to 7.2-bookworm due to the Redis licensing change
     image: redis:7.2-bookworm
     expose:
       - 6379
@@ -50,13 +90,13 @@ services:
       start_period: 30s
     restart: always
 
-  airflow-webserver:
+  airflow-apiserver:
     <<: *airflow-common
-    command: webserver
+    command: api-server
     ports:
       - "8080:8080"
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -82,6 +122,21 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
   airflow-worker:
     <<: *airflow-common
     command: celery worker
@@ -95,10 +150,13 @@ services:
       start_period: 30s
     environment:
       <<: *airflow-common-env
+      # Required to handle warm shutdown of the celery workers properly
       DUMB_INIT_SETSID: "0"
     restart: always
     depends_on:
       <<: *airflow-common-depends-on
+      airflow-apiserver:
+        condition: service_healthy
       airflow-init:
         condition: service_completed_successfully
 
@@ -126,11 +184,10 @@ services:
         if [[ -z "${AIRFLOW_UID}" ]]; then
           echo
           echo -e "\033[1;33mWARNING!!!: AIRFLOW_UID not set!\e[0m"
-          echo "If you are on Linux, you SHOULD follow the instructions below to set "
-          echo "AIRFLOW_UID environment variable, otherwise files will be owned by root."
-          echo "For other operating systems you can get rid of the warning with manually created .env file:"
-          echo "    See: https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html#setting-the-right-airflow-user"
+          echo "If you are on Linux, you SHOULD set AIRFLOW_UID in .env (output of 'id -u'),"
+          echo "otherwise files will be owned by root."
           echo
+          export AIRFLOW_UID=$$(id -u)
         fi
         one_meg=1048576
         mem_available=$$(($$(getconf _PHYS_PAGES) * $$(getconf PAGE_SIZE) / one_meg))
@@ -161,13 +218,13 @@ services:
         if [[ $${warning_resources} == "true" ]]; then
           echo
           echo -e "\033[1;33mWARNING!!!: You have not enough resources to run Airflow (see above)!\e[0m"
-          echo "Please follow the instructions to increase amount of resources available:"
-          echo "   https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html#before-you-begin"
           echo
         fi
-        mkdir -p /sources/logs /sources/dags /sources/plugins
-        chown -R "${AIRFLOW_UID}:0" /sources/{logs,dags,plugins}
-        exec /entrypoint airflow version
+        mkdir -v -p /opt/airflow/{logs,dags,plugins,config}
+        echo "Airflow version:"
+        /entrypoint airflow version
+        echo "Change ownership of files in shared volumes to ${AIRFLOW_UID}:0"
+        chown -R "${AIRFLOW_UID}:0" /opt/airflow/{logs,dags,plugins,config}
     environment:
       <<: *airflow-common-env
       _AIRFLOW_DB_MIGRATE: 'true'
@@ -176,8 +233,6 @@ services:
       _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
       _PIP_ADDITIONAL_REQUIREMENTS: ''
     user: "0:0"
-    volumes:
-      - ${AIRFLOW_PROJ_DIR:-.}:/sources
 
   airflow-cli:
     <<: *airflow-common
@@ -190,6 +245,8 @@ services:
       - bash
       - -c
       - airflow
+    depends_on:
+      <<: *airflow-common-depends-on
 
   flower:
     <<: *airflow-common
@@ -211,4 +268,7 @@ services:
         condition: service_completed_successfully
 
 volumes:
+  postgres-16-db-volume:
+  # Old Airflow 2.x / Postgres 13 data, used only by postgres-legacy for the
+  # data migration and kept for rollback — see MIGRATION.md. Remove once you no longer need it.
   postgres-db-volume:

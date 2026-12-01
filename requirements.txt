@@ -1,17 +1,24 @@
+# Airflow providers (versions resolved by the official 3.2.2 constraints file)
+apache-airflow-providers-standard
+apache-airflow-providers-fab
+apache-airflow-providers-celery
+apache-airflow-providers-postgres
 apache-airflow-providers-http
 apache-airflow-providers-amazon
+
+# Data / storage
 pandas
 numpy
-psycopg2-binary==2.9.11
-requests
-lxml
-minio
-boto3
-pillow
 pyarrow
 tables
+psycopg2-binary
+boto3
+minio
+requests
+lxml
+
+# Reports / PDF / images
 weasyprint
-wkhtmltopdf
 matplotlib
-Pillow
+pillow
 pypdf

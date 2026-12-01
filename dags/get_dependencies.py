@@ -1,7 +1,6 @@
-from airflow.models.dag import DAG
-from airflow.operators.bash import BashOperator
-from airflow.operators.python import PythonOperator
-from airflow.hooks.base import BaseHook
+from airflow.sdk import DAG, BaseHook
+from airflow.providers.standard.operators.bash import BashOperator
+from airflow.providers.standard.operators.python import PythonOperator
 from datetime import date, datetime
 import logging
 
@@ -35,7 +34,7 @@ with DAG(
     dag_id="get_dependencies",
     start_date=datetime(day=11, month=2, year=2026),
                     #  M H D   M D/S
-    schedule_interval="0 */4 * * *", # CRON
+    schedule="0 */4 * * *", # CRON
     catchup=False
 ) as dag:
     task_one = PythonOperator(
