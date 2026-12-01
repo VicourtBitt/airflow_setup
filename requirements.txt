@@ -1,23 +1,41 @@
-# Airflow providers (versions resolved by the official 3.2.2 constraints file)
+# Main Airflow environment.
+# Versions are resolved by the official Airflow constraints file (see Dockerfile);
+# only pin something here if you really need to, and keep it compatible.
+
+# --- Airflow providers ---
 apache-airflow-providers-standard
 apache-airflow-providers-fab
 apache-airflow-providers-celery
-apache-airflow-providers-postgres
 apache-airflow-providers-http
 apache-airflow-providers-amazon
+apache-airflow-providers-postgres
+apache-airflow-providers-common-sql
 
-# Data / storage
+# --- Ingestion / ELT ---
+dlt[duckdb,postgres,filesystem,parquet]   # declarative extract & load pipelines
+astronomer-cosmos                         # renders dbt projects as Airflow task groups
+
+# --- Dataframes / local analytics ---
 pandas
 numpy
+polars
+duckdb
 pyarrow
 tables
+
+# --- Data quality ---
+pandera
+
+# --- Storage / databases / HTTP ---
 psycopg2-binary
 boto3
+s3fs
 minio
 requests
 lxml
+openpyxl
 
-# Reports / PDF / images
+# --- Reports / PDF / images ---
 weasyprint
 matplotlib
 pillow

@@ -2,8 +2,9 @@
 
 A ready-to-run, Docker Compose based **Apache Airflow 3.2** stack using the
 **CeleryExecutor**, built for both local development and small production
-deployments. It ships a custom image with common data-engineering libraries
-(pandas, pyarrow, boto3/MinIO, PDF tooling) and the system libraries they need.
+deployments. It ships a custom image with a data-engineering toolbox —
+**dlt** for ingestion, **dbt** (+ Cosmos) for transformations, pandas/polars/DuckDB
+for dataframes, boto3/MinIO for storage and PDF tooling.
 
 > **Upgrading an existing Airflow 2.11 deployment of this repo?**
 > Follow [MIGRATION.md](MIGRATION.md) — it covers the Airflow upgrade, the
@@ -19,6 +20,8 @@ deployments. It ships a custom image with common data-engineering libraries
 - [Quick start](#quick-start)
 - [Project structure](#project-structure)
 - [Configuration](#configuration)
+- [Included libraries](#included-libraries)
+- [Using dlt and dbt](#using-dlt-and-dbt)
 - [Adding Python dependencies](#adding-python-dependencies)
 - [Writing DAGs](#writing-dags)
 - [Useful commands](#useful-commands)
@@ -138,9 +141,10 @@ docker compose --profile flower up -d
 
 ```
 .
-├── Dockerfile            # Custom image: Airflow 3.2.2 + system libs + requirements.txt (with constraints)
+├── Dockerfile            # Custom image: Airflow 3.2.2 + system libs + Python deps (with constraints) + dbt venv
 ├── docker-compose.yml    # Full Celery stack (api-server, scheduler, dag-processor, worker, triggerer, ...)
-├── requirements.txt      # Extra Python packages and providers baked into the image
+├── requirements.txt      # Extra Python packages and providers for the Airflow environment
+├── requirements-dbt.txt  # dbt-core + adapters, installed in a separate virtualenv
 ├── .env.example          # Template for .env (UID + secrets) — .env itself is git-ignored
 ├── MIGRATION.md          # Upgrade guide from the Airflow 2.11 version of this repo
 ├── config/
@@ -174,9 +178,102 @@ To see every effective value:
 docker compose run --rm airflow-cli airflow config list
 ```
 
+## Included libraries
+
+Everything below is baked into the image. The **main Airflow environment** is
+installed with the official Airflow constraints file; **dbt** gets its own
+virtualenv so its pins never clash with Airflow's.
+
+| Category                 | Packages                                                      | Environment        |
+| ------------------------ | ------------------------------------------------------------- | ------------------ |
+| Airflow providers        | `http`, `amazon`, `postgres`, `common-sql`, `standard`, `fab`, `celery` | Airflow            |
+| Ingestion / ELT          | `dlt[duckdb,postgres,filesystem,parquet]`                     | Airflow            |
+| dbt orchestration        | `astronomer-cosmos` (renders dbt models as Airflow tasks)     | Airflow            |
+| Transformations          | `dbt-core`, `dbt-postgres`, `dbt-duckdb`                      | `/opt/airflow/dbt_venv` |
+| Dataframes / analytics   | `pandas`, `numpy`, `polars`, `duckdb`, `pyarrow`, `tables`    | Airflow            |
+| Data quality             | `pandera`                                                     | Airflow            |
+| Storage / DB / HTTP      | `psycopg2-binary`, `boto3`, `s3fs`, `minio`, `requests`, `lxml`, `openpyxl` | Airflow |
+| Reports / PDF / images   | `weasyprint`, `matplotlib`, `pillow`, `pypdf`                 | Airflow            |
+
+Versions verified with this image (`pip check` clean in both environments):
+
+| Package | Version | | Package | Version |
+| --- | --- | --- | --- | --- |
+| apache-airflow | 3.2.2 | | dbt-core | 1.12.7 |
+| dlt | 1.32.0 | | dbt-postgres | 1.11.0 |
+| astronomer-cosmos | 1.16.0 | | dbt-duckdb | 1.11.1 |
+| pandas | 2.3.3 | | duckdb (dbt venv) | 2.0.1 |
+| polars | 1.40.1 | | duckdb (Airflow) | 1.5.6 |
+| pyarrow | 24.0.0 | | SQLAlchemy | 2.0.49 |
+
+> A DAG that loads data with dlt and then runs dbt models through Cosmos was
+> run end-to-end on this stack (CeleryExecutor). DuckDB files written by dbt
+> are readable from the Airflow environment.
+
+## Using dlt and dbt
+
+**dlt** runs in the Airflow environment, so call it straight from a task:
+
+```python
+import dlt
+from airflow.sdk import task
+
+
+@task
+def load_orders():
+    pipeline = dlt.pipeline(
+        pipeline_name="orders",
+        destination="postgres",  # or "duckdb", "filesystem" (S3/MinIO), ...
+        dataset_name="raw",
+    )
+    pipeline.run(fetch_orders(), table_name="orders")  # fetch_orders: your generator
+```
+
+dlt reads destination credentials from environment variables, e.g.
+`DESTINATION__POSTGRES__CREDENTIALS=postgresql://user:pass@host:5432/db`.
+
+**dbt** lives in `/opt/airflow/dbt_venv` (exported as `DBT_VENV_PATH`). Put
+your dbt project under `dags/dbt/<project>` so it is mounted into every
+container, then either call the binary directly:
+
+```python
+# from airflow.providers.standard.operators.bash import BashOperator
+BashOperator(
+    task_id="dbt_build",
+    bash_command="$DBT_VENV_PATH/bin/dbt build --project-dir /opt/airflow/dags/dbt/my_project --profiles-dir /opt/airflow/dags/dbt/my_project",
+)
+```
+
+or let **Cosmos** turn each dbt model into its own Airflow task (with retries,
+lineage and per-model logs):
+
+```python
+import os
+from cosmos import DbtTaskGroup, ProjectConfig, ProfileConfig, ExecutionConfig
+
+DBT_PROJECT = "/opt/airflow/dags/dbt/my_project"
+
+transform = DbtTaskGroup(
+    group_id="transform",
+    project_config=ProjectConfig(DBT_PROJECT),
+    profile_config=ProfileConfig(
+        profile_name="my_project",
+        target_name="prod",
+        profiles_yml_filepath=f"{DBT_PROJECT}/profiles.yml",
+    ),
+    execution_config=ExecutionConfig(
+        dbt_executable_path=f"{os.environ['DBT_VENV_PATH']}/bin/dbt",
+    ),
+)
+```
+
+Need another warehouse? Add its adapter (`dbt-snowflake`, `dbt-bigquery`,
+`dbt-redshift`, ...) to `requirements-dbt.txt` and rebuild.
+
 ## Adding Python dependencies
 
-1. Add the package to `requirements.txt`.
+1. Add the package to `requirements.txt` — or to `requirements-dbt.txt` for
+   dbt adapters/packages.
 2. If it needs OS libraries, add them to the `apt-get install` line in the `Dockerfile`.
 3. Rebuild and restart:
 
@@ -311,6 +408,7 @@ docker compose run --rm airflow-cli airflow dags list-import-errors
 - [ ] Change the default Postgres credentials and avoid exposing it publicly
 - [ ] Put the api-server behind a reverse proxy with TLS
 - [ ] Back up the `postgres-16-db-volume` regularly
+- [ ] Pin the non-Airflow packages you depend on (dlt, dbt, polars, ...) for reproducible builds
 - [ ] Consider a secrets backend (e.g. AWS Secrets Manager) for connections
 
 ## License

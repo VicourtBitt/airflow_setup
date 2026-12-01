@@ -16,10 +16,19 @@ RUN apt-get update \
 
 USER airflow
 
-# Installing with the official constraints keeps Airflow, its providers and
-# shared libraries (pandas, boto3, psycopg2, ...) on versions tested together.
+# Main Airflow environment. The official constraints file keeps Airflow, its
+# providers and shared libraries (pandas, SQLAlchemy, boto3, ...) on versions
+# tested together.
 COPY requirements.txt ./requirements.txt
 RUN python3 -m pip install --no-cache-dir \
     "apache-airflow==${AIRFLOW_VERSION}" \
     -r ./requirements.txt \
     --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-${PYTHON_VERSION}.txt"
+
+# dbt lives in its own virtualenv: dbt-core pins libraries (protobuf, networkx,
+# jsonschema, ...) that would otherwise conflict with Airflow's.
+# Call it as /opt/airflow/dbt_venv/bin/dbt (or via Cosmos' dbt_executable_path).
+ENV DBT_VENV_PATH=/opt/airflow/dbt_venv
+COPY requirements-dbt.txt ./requirements-dbt.txt
+RUN python3 -m venv "${DBT_VENV_PATH}" \
+    && "${DBT_VENV_PATH}/bin/pip" install --no-cache-dir -r ./requirements-dbt.txt

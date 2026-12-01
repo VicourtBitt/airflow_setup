@@ -1,0 +1,6 @@
+# Installed into a separate virtualenv (/opt/airflow/dbt_venv), NOT the
+# Airflow environment, so dbt's pins never conflict with Airflow's.
+# Add the adapters you need (dbt-snowflake, dbt-bigquery, dbt-redshift, ...).
+dbt-core
+dbt-postgres
+dbt-duckdb

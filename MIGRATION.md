@@ -25,6 +25,7 @@ your DAG history, connections, variables and users.
 | UID                | Hard-coded `1000`                             | `AIRFLOW_UID` from `.env`                                        |
 | Start-up order     | Airflow didn't wait for Postgres (first `airflow-init` could fail) | Postgres healthcheck + `depends_on: service_healthy` |
 | `requirements.txt` | `wkhtmltopdf` (yanked, Python 2-only PyPI wrapper — breaks the build), `psycopg2-binary==2.9.11`, duplicate `Pillow` | Removed / unpinned (versions come from constraints); Airflow providers listed explicitly |
+| New libraries      | — | dlt, astronomer-cosmos, polars, duckdb, pandera, s3fs, openpyxl; dbt-core/postgres/duckdb in `/opt/airflow/dbt_venv` |
 
 ### Config options that moved
 
